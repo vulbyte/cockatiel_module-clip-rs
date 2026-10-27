@@ -150,7 +150,7 @@ async fn register_commands(
 ) {
     let id = identity.lock().await.clone();
     let commands = ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: id.auth,
         module_name: id.module,
         module_instance_uuid7: id.instance,
@@ -407,7 +407,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match container.payload {
                     Some(ModulePayload::AuthVerify(_)) => {
                         let reply = ContainerForEngine {
-                            version: 2,
+                            version: 3,
                             auth_token: id.auth.clone(),
                             module_name: id.module.clone(),
                             module_instance_uuid7: id.instance.clone(),
@@ -436,7 +436,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Some(ModulePayload::MessagePreProcess(pre)) => {
                         if !pre.message_uuid7.is_empty() {
                             let receipt = ContainerForEngine {
-                                version: 2,
+                                version: 3,
                                 auth_token: id.auth.clone(),
                                 module_name: id.module.clone(),
                                 module_instance_uuid7: id.instance.clone(),
@@ -449,7 +449,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // Ack every pre-process message so the pipeline advances
                         // (echo the raw message back with the same uuid).
                         let ack = ContainerForEngine {
-                            version: 2,
+                            version: 3,
                             auth_token: id.auth.clone(),
                             module_name: id.module.clone(),
                             module_instance_uuid7: id.instance.clone(),
@@ -476,7 +476,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             let request_id = uuid::Uuid::new_v4().to_string();
                             let query = ContainerForEngine {
-                                version: 2,
+                                version: 3,
                                 auth_token: id.auth.clone(),
                                 module_name: id.module.clone(),
                                 module_instance_uuid7: id.instance.clone(),
@@ -575,7 +575,7 @@ async fn handle_clip_result(
         Some(start) if now >= start => {
             let ts = fmt_ts(now - start);
             let clip = ContainerForEngine {
-                version: 2,
+                version: 3,
                 auth_token: id.auth.clone(),
                 module_name: id.module.clone(),
                 module_instance_uuid7: id.instance.clone(),
@@ -592,7 +592,7 @@ async fn handle_clip_result(
 
             // Reply in chat (engine-authored) with the retrievable timestamp.
             let reply = ContainerForEngine {
-                version: 2,
+                version: 3,
                 auth_token: id.auth.clone(),
                 module_name: id.module.clone(),
                 module_instance_uuid7: id.instance.clone(),
@@ -626,7 +626,7 @@ async fn handle_clip_result(
                 origin: "clip".to_string(),
             };
             let reject = ContainerForEngine {
-                version: 2,
+                version: 3,
                 auth_token: id.auth.clone(),
                 module_name: id.module.clone(),
                 module_instance_uuid7: id.instance.clone(),
@@ -637,7 +637,7 @@ async fn handle_clip_result(
 
             // Reply in chat (engine-authored) so the user sees why.
             let reply = ContainerForEngine {
-                version: 2,
+                version: 3,
                 auth_token: id.auth.clone(),
                 module_name: id.module.clone(),
                 module_instance_uuid7: id.instance.clone(),
