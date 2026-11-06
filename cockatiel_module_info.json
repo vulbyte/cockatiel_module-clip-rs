@@ -28,18 +28,14 @@
     "run",
     "--release"
   ],
-  "credentials": [
-    {
-      "key": "command_flag",
-      "label": "Command Flag",
-      "list": false,
-      "sensitive": false
-    }
-  ],
+  "credentials": [],
   "description": "chat-command clip — timestamps the stream from its start (from the timeline's stream-start event) when a user types !clip; rejects with 'no stream to timestamp' if the stream hasn't started",
   "launch_command": "cargo",
   "min_rank": 0.4,
   "name": "clip",
+  "permissions": [
+    "chat:reply"
+  ],
   "price": 0,
   "release": {
     "base_url": "https://github.com/vulbyte/cockatiel_module-clip-rs/releases/download",
@@ -48,8 +44,5 @@
   },
   "root_file": "./src/main.rs",
   "terminal": false,
-  "version": "0.1.0",
-  "permissions": [
-    "chat:reply"
-  ]
+  "version": "0.1.0"
 }
