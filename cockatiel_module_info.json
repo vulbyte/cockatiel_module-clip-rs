@@ -29,9 +29,9 @@
     "--release"
   ],
   "credentials": [],
-  "description": "chat-command clip — timestamps the stream from its start (from the timeline's stream-start event) when a user types !clip; rejects with 'no stream to timestamp' if the stream hasn't started",
+  "description": "chat-command clip — timestamps the stream from its normalized start (OBS when active, else the average of active platform starts) using timeline stream-start/stream-end logs when a user types !clip; rejects with 'no stream to timestamp' if no stream is active",
   "launch_command": "cargo",
-  "min_rank": 0.4,
+  "min_rank": 0.949999988079071,
   "name": "clip",
   "permissions": [
     "chat:reply"

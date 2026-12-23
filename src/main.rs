@@ -2,11 +2,12 @@
 //! current stream position.
 //!
 //! Flow: the engine routes a `!clip` message to this module (it is the owner of
-//! the command). The module looks up the platform's STREAM-START event in the
-//! timeline database (the `[stream-start] ...` records the twitch/kick/youtube
-//! adapters persist), computes `now - stream_start`, and:
-//!   - if the stream hasn't started (no event yet, or now < start): flags the
-//!     message via a ChatMessageRejected ("no stream to timestamp");
+//! the command). The module looks up the latest `[stream-start]`/`[stream-end]`
+//! events in the timeline database (persisted by every adapter), normalizes
+//! them into one canonical stream start (OBS when active, otherwise the average
+//! of every active platform start), computes `now - normalized_start`, and:
+//!   - if no stream is active (or now < start): flags the message via a
+//!     ChatMessageRejected ("no stream to timestamp");
 //!   - otherwise: records a clip event to the timeline with the HH:MM:SS
 //!     timestamp.
 //!
@@ -15,6 +16,7 @@
 
 use futures_util::{SinkExt, StreamExt};
 use prost::Message;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex as AsyncMutex;
@@ -35,7 +37,6 @@ type WsWriteHalf = futures_util::stream::SplitSink<
 >;
 
 const COMMAND_NAME: &str = "clip";
-const DEFAULT_FLAG: &str = "!";
 const DEFAULT_RECONNECT_BASE_SECS: u32 = 1;
 const DEFAULT_RECONNECT_MAX_SECS: u32 = 30;
 const CSV_FILE: &str = "clips.csv";
@@ -51,12 +52,10 @@ fn default_clip_dir(home: Option<String>) -> String {
 }
 
 /// Module config convention: settings live in config.json's `module_specific`
-/// and are created (with defaults) when missing. Reads the configured command
-/// flag plus the reconnect backoff bounds, backfilling defaults for any missing
-/// key.
+/// and are created (with defaults) when missing. Reads the reconnect backoff
+/// bounds and clip directory, backfilling defaults for any missing key.
 #[derive(Debug, Clone)]
 struct ModuleSettings {
-    command_flag: String,
     reconnect_base_secs: u32,
     reconnect_max_secs: u32,
     clip_dir: String,
@@ -72,11 +71,6 @@ fn ensure_defaults() -> ModuleSettings {
         .and_then(|ms| ms.as_object())
         .cloned()
         .unwrap_or_default();
-    let command_flag = ms
-        .get("command_flag")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| DEFAULT_FLAG.to_string());
     let reconnect_base_secs = ms
         .get("reconnect_base_secs")
         .and_then(|v| v.as_u64())
@@ -99,9 +93,6 @@ fn ensure_defaults() -> ModuleSettings {
                 .or_insert_with(|| serde_json::json!({}))
                 .as_object_mut()
             {
-                if !ms.contains_key("command_flag") {
-                    ms.insert("command_flag".into(), serde_json::json!(command_flag));
-                }
                 if !ms.contains_key("reconnect_base_secs") {
                     ms.insert("reconnect_base_secs".into(), serde_json::json!(reconnect_base_secs));
                 }
@@ -116,7 +107,6 @@ fn ensure_defaults() -> ModuleSettings {
         }
     }
     ModuleSettings {
-        command_flag,
         reconnect_base_secs,
         reconnect_max_secs,
         clip_dir,
@@ -146,7 +136,6 @@ async fn send_container(write_shared: &Arc<AsyncMutex<WsWriteHalf>>, container: 
 async fn register_commands(
     write_shared: &Arc<AsyncMutex<WsWriteHalf>>,
     identity: &Arc<AsyncMutex<EngineIdentity>>,
-    command_flag: &str,
 ) {
     let id = identity.lock().await.clone();
     let commands = ContainerForEngine {
@@ -157,15 +146,16 @@ async fn register_commands(
         payload: Some(EnginePayload::Commands(Commands {
             commands: vec![Command {
                 command_name: COMMAND_NAME.to_string(),
-                command_flag: command_flag.to_string(),
+                command_flag: String::new(),
                 command_description: "clip — timestamp the stream at its current position".to_string(),
                 command_flags: vec![],
+                raw_args: String::new(),
             }],
             alert_on_unknown_command: false,
         })),
     };
     send_container(write_shared, commands).await;
-    info!("registered !{} command", COMMAND_NAME);
+    info!("registered {} command", COMMAND_NAME);
 }
 
 // ── Stream-start lookup + timestamp helpers ──────────────────────────────
@@ -236,10 +226,8 @@ fn fmt_ts(secs: i64) -> String {
     format!("{:02}:{:02}:{:02}", h, m, sec)
 }
 
-/// Extract the ISO start time from a `[stream-start] ... went live at <ISO> ...`
-/// timeline message. Returns None if it can't be found/parsed.
-fn extract_start_time(msg: &str) -> Option<i64> {
-    let needle = "went live at ";
+/// Extract an ISO timestamp following `needle` in a timeline log message.
+fn extract_time_after(msg: &str, needle: &str) -> Option<i64> {
     let idx = msg.find(needle)?;
     let rest = msg[idx + needle.len()..].trim_start();
     let iso = rest
@@ -250,42 +238,114 @@ fn extract_start_time(msg: &str) -> Option<i64> {
     parse_iso_utc(iso)
 }
 
-/// Is the incoming routed message actually the `!clip` command? The engine
-/// routes commands to the owning module via targeted routing, but the module
-/// also sits in the pre-process fanout for non-command messages — so only act
-/// when the engine attached a parsed `clip` command (or the raw text starts
-/// with the flag+name).
-fn is_clip_command(chat: Option<&ChatMessage>, flag: &str) -> bool {
-    if let Some(c) = chat {
-        if let Some(cmd) = &c.command {
-            if cmd.command_name == COMMAND_NAME {
-                return true;
-            }
-        }
-        let raw = c.raw_message.trim_start();
-        if raw.starts_with(&format!("{}{}", flag, COMMAND_NAME)) {
-            return true;
-        }
-    }
-    false
+/// Extract the ISO start time from a `[stream-start] ... went live at <ISO> ...`
+/// timeline message. Returns None if it can't be found/parsed.
+fn extract_start_time(msg: &str) -> Option<i64> {
+    extract_time_after(msg, "went live at ")
 }
 
-/// A `TimelineQuery` to find the platform's most recent stream-start event.
-/// The adapters persist them via log_to_timeline → archival events whose
-/// raw_message begins `[stream-start] <platform>: ...`. This is a typed query,
-/// not raw SQL.
-fn stream_start_query(platform: &str, request_id: &str) -> TimelineQuery {
+/// The kind of stream boundary log an adapter emitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamLogKind {
+    Start,
+    End,
+}
+
+/// Parsed `[stream-start]` / `[stream-end]` timeline log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StreamLog {
+    kind: StreamLogKind,
+    platform: String,
+    start_epoch: Option<i64>,
+}
+
+/// Parse an adapter boundary log. Returns None for unrelated log lines.
+fn parse_stream_log(msg: &str) -> Option<StreamLog> {
+    let trimmed = msg.trim_start();
+    let (kind, rest) = if let Some(rest) = trimmed.strip_prefix("[stream-start]") {
+        (StreamLogKind::Start, rest)
+    } else {
+        let rest = trimmed.strip_prefix("[stream-end]")?;
+        (StreamLogKind::End, rest)
+    };
+    let rest = rest.trim_start();
+    let platform = rest.split(':').next()?.trim();
+    if platform.is_empty() {
+        return None;
+    }
+    let start_epoch = if kind == StreamLogKind::Start {
+        extract_start_time(trimmed)
+    } else {
+        None
+    };
+    Some(StreamLog {
+        kind,
+        platform: platform.to_string(),
+        start_epoch,
+    })
+}
+
+/// From newest-first timeline events, return the currently active platforms and
+/// their stream start epochs. The first event seen for a platform is its latest
+/// state; a start log activates it, an end log deactivates it.
+fn active_streams(events: &[TimelineEvent]) -> Vec<(String, i64)> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut active = Vec::new();
+    for event in events {
+        let Some(log) = parse_stream_log(&event.raw_message) else {
+            continue;
+        };
+        if !seen.insert(log.platform.clone()) {
+            continue;
+        }
+        if log.kind == StreamLogKind::Start {
+            if let Some(start) = log.start_epoch {
+                active.push((log.platform, start));
+            }
+        }
+    }
+    active
+}
+
+/// Normalize active stream starts into one canonical epoch: OBS is the source
+/// of truth when present (its start is already the older of stream/record);
+/// otherwise average every active platform start.
+fn normalized_start(active: &[(String, i64)]) -> Option<i64> {
+    if active.is_empty() {
+        return None;
+    }
+    if let Some((_, obs_start)) = active.iter().filter(|(p, _)| p == "obs").min_by_key(|(_, s)| *s) {
+        return Some(*obs_start);
+    }
+    let sum: i64 = active.iter().map(|(_, s)| *s).sum();
+    Some(sum / active.len() as i64)
+}
+
+/// Is the incoming routed message actually the `clip` command? The engine
+/// routes commands to the owning module via targeted routing and attaches the
+/// parsed command, so rely on `chat.command` rather than re-parsing the raw
+/// text with a module-local prefix.
+fn is_clip_command(chat: Option<&ChatMessage>) -> bool {
+    chat.and_then(|c| c.command.as_ref())
+        .is_some_and(|cmd| cmd.command_name == COMMAND_NAME)
+}
+
+/// A `TimelineQuery` for every adapter's latest stream boundary logs.
+/// Adapters persist `[stream-start]`/`[stream-end]` via log_to_timeline, so the
+/// shared `[stream-` prefix fetches all platforms newest-first. This is a typed
+/// query, not raw SQL.
+fn stream_logs_query(request_id: &str) -> TimelineQuery {
     TimelineQuery {
         timeline_id_uuid7: String::new(),
         request_id: request_id.to_string(),
         event_type: 0,
-        platform: platform.to_string(),
+        platform: String::new(),
         user_uuid7: String::new(),
         kind: String::new(),
-        raw_prefix: format!("[stream-start] {}:", platform),
+        raw_prefix: "[stream-".to_string(),
         pipeline_status: String::new(),
         since_ms: 0,
-        limit: 1,
+        limit: 500,
         offset: 0,
     }
 }
@@ -369,13 +429,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }));
 
     let settings = ensure_defaults();
-    let command_flag = settings.command_flag.clone();
     let reconnect_base_secs = settings.reconnect_base_secs;
     let reconnect_max_secs = settings.reconnect_max_secs;
     let clip_dir_for_task = settings.clip_dir.clone();
     let write_for_task = Arc::clone(&write_shared);
     let identity_for_task = Arc::clone(&identity);
-    let command_flag_for_task = command_flag.clone();
 
     tokio::spawn(async move {
         let mut read = read;
@@ -387,7 +445,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         loop {
             // Fresh session (initial connect + every reconnect): register the
             // command — the engine forgets commands when a socket drops.
-            register_commands(&write_for_task, &identity_for_task, &command_flag_for_task).await;
+            register_commands(&write_for_task, &identity_for_task).await;
             loop {
                 let Some(msg) = read.next().await else { break };
                 let data = match msg {
@@ -463,7 +521,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         send_container(&write_for_task, ack).await;
 
                         // Act only on the routed `!clip` command.
-                        if is_clip_command(pre.raw_message.as_ref(), &command_flag_for_task)
+                        if is_clip_command(pre.raw_message.as_ref())
                             && !pre.message_uuid7.is_empty()
                         {
                             let platform = pre
@@ -481,7 +539,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 module_name: id.module.clone(),
                                 module_instance_uuid7: id.instance.clone(),
                                 payload: Some(EnginePayload::TimelineQuery(
-                                    stream_start_query(&platform, &request_id),
+                                    stream_logs_query(&request_id),
                                 )),
                             };
                             send_container(&write_for_task, query).await;
@@ -561,10 +619,8 @@ async fn handle_clip_result(
     res: &TimelineQueryResult,
 ) {
     let id = identity.lock().await.clone();
-    let mut start_epoch: Option<i64> = None;
-    if let Some(event) = res.events.first() {
-        start_epoch = extract_start_time(&event.raw_message);
-    }
+    let active = active_streams(&res.events);
+    let start_epoch = normalized_start(&active);
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -705,26 +761,81 @@ mod tests {
                 command_flag: "!".into(),
                 command_description: String::new(),
                 command_flags: vec![],
+                raw_args: String::new(),
             }),
             channel_id: String::new(),
             user_data: None,
         };
-        assert!(is_clip_command(Some(&chat), "!"));
+        assert!(is_clip_command(Some(&chat)));
         let other = ChatMessage {
             command: None,
             raw_message: "hello".into(),
             ..chat.clone()
         };
-        assert!(!is_clip_command(Some(&other), "!"));
+        assert!(!is_clip_command(Some(&other)));
+        // A raw-prefix lookalike without an engine-attached command is ignored.
+        let legacy = ChatMessage {
+            command: None,
+            raw_message: "!clip".into(),
+            ..chat.clone()
+        };
+        assert!(!is_clip_command(Some(&legacy)));
     }
 
     #[test]
-    fn stream_start_query_targets_the_platform() {
-        let q = stream_start_query("kick", "req-1");
+    fn stream_logs_query_targets_all_platforms() {
+        let q = stream_logs_query("req-1");
         assert_eq!(q.request_id, "req-1");
-        assert_eq!(q.platform, "kick");
-        assert_eq!(q.raw_prefix, "[stream-start] kick:");
-        assert_eq!(q.limit, 1);
+        assert_eq!(q.platform, "");
+        assert_eq!(q.raw_prefix, "[stream-");
+        assert_eq!(q.limit, 500);
+    }
+
+    #[test]
+    fn parses_start_and_end_stream_logs() {
+        let start = parse_stream_log(
+            "[stream-start] twitch: channel 'vulbyte' went live at 2026-09-24T20:00:00Z — title: \"x\"",
+        )
+        .unwrap();
+        assert_eq!(start.kind, StreamLogKind::Start);
+        assert_eq!(start.platform, "twitch");
+        assert_eq!(start.start_epoch, parse_iso_utc("2026-09-24T20:00:00Z"));
+        let end = parse_stream_log(
+            "[stream-end] kick: channel 'vulbyte' went offline at 2026-09-24T22:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(end.kind, StreamLogKind::End);
+        assert_eq!(end.platform, "kick");
+        assert_eq!(end.start_epoch, None);
+        assert!(parse_stream_log("unrelated").is_none());
+    }
+
+    #[test]
+    fn active_streams_uses_the_latest_event_per_platform() {
+        let ev = |msg: &str| TimelineEvent {
+            raw_message: msg.to_string(),
+            ..Default::default()
+        };
+        let events = vec![
+            ev("[stream-end] kick: channel 'v' went offline at 2026-09-24T22:00:00Z"),
+            ev("[stream-start] kick: channel 'v' went live at 2026-09-24T20:00:00Z — title: \"x\""),
+            ev("[stream-start] twitch: channel 'v' went live at 2026-09-24T20:05:00Z — title: \"x\""),
+            ev("[stream-end] twitch: channel 'v' went offline at 2026-09-24T19:00:00Z"),
+        ];
+        let active = active_streams(&events);
+        assert_eq!(active, vec![("twitch".to_string(), parse_iso_utc("2026-09-24T20:05:00Z").unwrap())]);
+    }
+
+    #[test]
+    fn normalized_start_prefers_obs_then_averages() {
+        let t1 = parse_iso_utc("2026-09-24T20:00:00Z").unwrap();
+        let t2 = parse_iso_utc("2026-09-24T20:10:00Z").unwrap();
+        let obs = ("obs".to_string(), t1 - 60);
+        let with_obs = vec![("twitch".to_string(), t1), obs.clone()];
+        assert_eq!(normalized_start(&with_obs), Some(t1 - 60));
+        let without_obs = vec![("twitch".to_string(), t1), ("kick".to_string(), t2)];
+        assert_eq!(normalized_start(&without_obs), Some((t1 + t2) / 2));
+        assert_eq!(normalized_start(&[]), None);
     }
 
     #[test]
